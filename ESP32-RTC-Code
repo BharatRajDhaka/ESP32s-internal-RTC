@@ -1,0 +1,158 @@
+#include <WiFi.h>
+#include <time.h>
+
+const char* WIFI_SSID     = "BharatRaj";
+const char* WIFI_PASSWORD = "NONE";
+
+static const char* TZ_IST = "IST-5:30";
+
+static const char* NTP_PRIMARY   = "time.google.com";
+static const char* NTP_FALLBACK1 = "pool.ntp.org";
+
+static const uint32_t WIFI_CONNECT_TIMEOUT_MS  = 20000;
+static const uint32_t INITIAL_SYNC_MAX_WAIT_MS = 5000;
+static const uint32_t RESYNC_INTERVAL_SEC      = 6 * 3600;
+
+RTC_DATA_ATTR time_t lastSyncEpoch = 0;
+
+unsigned long lastPrintMs = 0;
+unsigned long lastResyncCheckMs = 0;
+
+static bool timeIsReasonable() {
+  time_t now = time(nullptr);
+  return now >= 1672531200;
+}
+
+static void printNowIST() {
+  struct tm ti;
+  if (getLocalTime(&ti, 50)) {
+    char buf[64];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &ti);
+    Serial.printf("[TIME] %s\n", buf);
+  } else {
+    Serial.println("[TIME] Not set");
+  }
+}
+
+static bool ensureWiFiConnected(uint32_t timeoutMs) {
+  if (WiFi.status() == WL_CONNECTED) return true;
+
+  Serial.printf("[WIFI] Connecting to %s ...\n", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+
+  WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, IPAddress(8,8,8,8), IPAddress(1,1,1,1));
+
+  unsigned long t0 = millis();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeoutMs) {
+    delay(200);
+    Serial.print('.');
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WIFI] Connected. IP: %s  RSSI:%d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    return true;
+  } else {
+    Serial.println("[WIFI] Connect failed or timed out.");
+    return false;
+  }
+}
+
+static bool resolveOrCopy(const char* host, char out[32], const char* label) {
+  unsigned long t0 = millis();
+  IPAddress ip;
+  bool ok = (WiFi.hostByName(host, ip) == 1);
+  unsigned long dt = millis() - t0;
+  if (ok) {
+    String s = ip.toString();
+    s.toCharArray(out, 32);
+    Serial.printf("[DNS] %s -> %s in %lu ms\n", host, out, dt);
+    return true;
+  } else {
+    Serial.printf("[DNS] %s resolution failed in %lu ms; using hostname\n", host, dt);
+    strlcpy(out, host, 32);
+    return false;
+  }
+}
+
+static void configureTimeISTWithResolvedServers() {
+  static char s1[32], s2[32], s3[32];
+  resolveOrCopy(NTP_PRIMARY,   s1, "NTP1");
+  resolveOrCopy(NTP_FALLBACK1, s2, "NTP2");
+  Serial.printf("[NTP] Using servers: %s, %s, %s\n", s1, s2, s3);
+  configTzTime(TZ_IST, s1, s2, s3);
+}
+
+static bool waitForInitialNtp(uint32_t maxWaitMs) {
+  unsigned long start = millis();
+  struct tm ti;
+  while ((millis() - start) < maxWaitMs) {
+    if (getLocalTime(&ti, 100)) {
+      time_t now = mktime(&ti);
+      if (now >= 1672531200) return true;
+    }
+    delay(100);
+  }
+  return timeIsReasonable();
+}
+
+static bool syncTimeIfNeeded(bool force = false) {
+  time_t now = time(nullptr);
+  bool initialNeeded  = !timeIsReasonable();
+  bool periodicNeeded = timeIsReasonable() && (lastSyncEpoch == 0 || (now - lastSyncEpoch) > RESYNC_INTERVAL_SEC);
+
+  if (!(force || initialNeeded || periodicNeeded)) return true;
+
+  if (!ensureWiFiConnected(5000)) {
+    Serial.println("[SYNC] WiFi unavailable; will try later.");
+    return false;
+  }
+
+  Serial.println("[NTP] Configuring IST and starting sync...");
+  configureTimeISTWithResolvedServers();
+
+  bool ok = waitForInitialNtp(INITIAL_SYNC_MAX_WAIT_MS);
+  if (ok) {
+    time_t tnow = time(nullptr);
+    lastSyncEpoch = tnow;
+    struct tm ti;
+    localtime_r(&tnow, &ti);
+    char buf[64];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &ti);
+    Serial.printf("[NTP] Time synced: %s (epoch %ld)\n", buf, (long)tnow);
+  } else {
+    Serial.println("[NTP] No SNTP response within short wait; continuing and will retry.");
+  }
+  return ok;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\n=== ESP32 RTC + IST + Faster NTP (Diag) ===");
+
+  if (ensureWiFiConnected(WIFI_CONNECT_TIMEOUT_MS)) {
+    (void)syncTimeIfNeeded(true);
+  } else {
+    if (!timeIsReasonable()) {
+      Serial.println("[INIT] No WiFi and time not set; will retry in loop.");
+    } else {
+      Serial.println("[INIT] No WiFi, but RTC has valid time.");
+    }
+  }
+}
+
+void loop() {
+  if (millis() - lastPrintMs >= 1000) {
+    lastPrintMs = millis();
+    printNowIST();
+  }
+  if (millis() - lastResyncCheckMs >= 10000) {
+    lastResyncCheckMs = millis();
+    (void)syncTimeIfNeeded(false);
+  }
+}
